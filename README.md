@@ -1,211 +1,317 @@
 # 🛡️ Network Intrusion Detection System (NIDS)
 
-A machine learning-based network intrusion detection system with explainable predictions, a live monitoring dashboard, a real-time packet capture pipeline, and a production-style inference API — built to classify network traffic into 15 categories (14 attack types + benign) using real network flow data.
+A machine learning-based network intrusion detection system that classifies network flows into 15 categories (14 attack types + benign), explains its predictions with SHAP, serves them through an API and a live dashboard, and includes a real-time packet capture prototype, a payload-level web-attack classifier, and a compare-and-promote retraining pipeline.
+
+**Live demo (simulated live stream on held-out data):** https://network-intrusion-detection-system-eflspv5g9cnxf4rzfwuky2.streamlit.app/
 
 ---
 
 ## Overview
 
-This project goes beyond a typical "train a model on a static dataset" exercise by combining:
-
-- A **custom flow-based feature extraction pipeline** built from scratch using Scapy, applied to self-captured network traffic
-- A **multi-class classifier comparison** (Random Forest vs. XGBoost) trained on CICIDS2017, a large-scale, peer-reviewed intrusion detection research dataset (2.5M+ flows after cleaning)
-- **SHAP-based explainability** — every prediction can be traced back to the specific features that drove it, not just a black-box label
-- A **live-updating, multi-page Streamlit dashboard** (Dashboard, Alerts, Traffic Monitor, System Analytics, Reports, Settings) streaming real model predictions with live, on-demand SHAP explanations
-- A **standalone FastAPI inference service**, decoupled from the dashboard
-- A **real-time packet capture pipeline** (Scapy + Npcap) that reconstructs flows and generates live predictions from genuinely live traffic
-- **Slack alerting** for high-severity detections
-- A **retraining pipeline** with compare-and-promote logic, so a new model only replaces the deployed one if it's actually better
+- **Flow-based multi-class classifier** (Random Forest and XGBoost) trained on CICIDS2017 (2.57M flows after cleaning)
+- **Class-imbalance handling:** benign downsampling, class weights, and per-class evaluation instead of accuracy alone
+- **Robustness checks:** 5-fold stratified cross-validation, a `Destination Port` ablation, feature-subset tests, calibration, and evaluation at a realistic benign ratio
+- **SHAP explainability:** global importance plus live, on-demand per-alert explanations in the dashboard
+- **Specialized web-attack model:** character n-gram TF-IDF + Logistic Regression on HTTP payloads, covering attacks that flow statistics cannot see
+- **FastAPI inference service** exposing the flow model and the web-attack model
+- **Streamlit dashboard** (6 pages) replaying real held-out flows through the model
+- **Custom Scapy flow extractor** built from scratch on self-captured traffic
+- **Live packet capture prototype** (Scapy) with Slack alerting
+- **Retraining pipeline** with compare-and-promote logic
+- **Docker support** for the dashboard and the API
 
 ---
 
 ## Architecture
 
 ```
-Raw traffic (pcap)                 Custom Scapy flow extractor        Feature CSV
-   (self-captured)         --->     (5-tuple grouping,          --->  (own pipeline)
-                                     flow timeout, time-window
-                                     aggregate features)
+CICIDS2017 raw CSVs (8 files, 2.83M rows)
+   │  explore_cicids.py      combine files, strip column names
+   ▼
+cicids2017_combined.csv
+   │  preprocess_cicids.py   per-file cleaning: dtype downcast, label repair,
+   │                         inf/NaN removal, de-duplication (2,572,640 rows)
+   ▼
+cicids2017_cleaned.csv
+   │  downsample_benign.py   keep all attacks, ~200K of 2.15M benign rows
+   ▼
+cicids2017_downsampled.csv (625,740 rows: ~68% attack / ~32% benign)
+   │  stratified 80/20 split (500,592 train / 125,148 test)
+   ▼
+Random Forest ──┐
+                ├─► SHAP / confusion matrices ─► Streamlit dashboard (Random Forest)
+XGBoost ────────┘                             ─► FastAPI service (XGBoost)
+                                              ─► live_capture.py (XGBoost)
 
-CICIDS2017 raw CSVs        --->     Cleaning & preprocessing     --->  Combined,
-   (8 files, 2.8M rows)             (memory-safe, chunked;              cleaned,
-                                     dedup, encoding fixes,              balanced
-                                     inf/NaN handling)                   feature CSV
-                                                                              |
-                                                                              v
-                                                          Random Forest  /  XGBoost
-                                                             Classifier  (compared)
-                                                                              |
-                              ------------------------------------------------------------------
-                              |                    |                    |                      |
-                              v                    v                    v                      v
-                     Streamlit Dashboard      FastAPI Service    SHAP Explainability    Retraining Pipeline
-                     (live predictions,       (/predict,         (global + per-         (compare-and-
-                      confusion matrix,        /predict_sample)   prediction reasoning)   promote logic)
-                      severity alerts)
+HTTP payloads (CSIC 2010-derived) ─► URL-decode ─► char n-gram TF-IDF ─► Logistic Regression ─► /predict_web_attack
 
-Live traffic (NIC)  --->  Scapy live sniffer  --->  Real-time flow    --->  Model  --->  Slack Alert
-  (Npcap driver)           (live_capture.py)         reconstruction              (high-severity only)
+Own pcaps (Nmap SYN scan + benign) ─► extract_features.py ─► traffic_features.csv
+
+Live NIC ─► Scapy sniffer ─► flow reconstruction ─► model ─► console + Slack (high-severity only)
 ```
+
+Important: the dashboard serves the **Random Forest** (`nids_model.pkl`), while the API and live capture serve **XGBoost** (`nids_model_xgboost.pkl`). The dashboard does not call the API; both load model files directly.
 
 ---
 
-## Key Results
+## Results
 
-Trained on a class-balanced subset of CICIDS2017 (625,740 flows across 15 classes):
+### Data
 
-| Model | Accuracy | Notes |
+| Stage | Rows |
+|---|---|
+| CICIDS2017 raw | 2,830,743 |
+| After cleaning (inf/NaN and duplicates removed) | 2,572,640 |
+| After benign downsampling (training set source) | 625,740 |
+| Train / test split (stratified) | 500,592 / 125,148 |
+
+The test set keeps the same artificial class ratio as the downsampled data (about two-thirds attacks); see the realistic-ratio evaluation below.
+
+### Model comparison (test set, 125,148 flows)
+
+| Model | Accuracy | Macro F1 |
 |---|---|---|
-| Random Forest (class-weighted) | 99.66% | Baseline; strong on all well-represented classes |
-| XGBoost | **99.82%** | Better on rare classes (e.g., Infiltration recall 0.43 → 0.57, Bot precision 0.68 → 0.95) |
+| Random Forest (baseline, class-weighted) | 99.66% | 0.872 |
+| Random Forest (tuned, n=300, depth=30, min_samples_leaf=2, max_features=0.3) | 99.81% | 0.878 |
+| XGBoost | **99.82%** | **0.897** |
 
-- Honest limitations on extremely rare classes (e.g., Heartbleed: 11 total samples, Infiltration: 36 total samples) — lower recall here is an expected, documented consequence of insufficient training examples, not a modeling flaw. This mirrors a real, known challenge in intrusion detection: rare or novel attacks are inherently hard to learn reliably from limited historical data.
-- Confusion matrices (linear and log-scale) available in [`confusion_matrix.png`](confusion_matrix.png) and [`confusion_matrix_log.png`](confusion_matrix_log.png) — the log-scale version specifically surfaces misclassifications in rare classes that a linear color scale would hide.
+Accuracy is dominated by the large classes, so **macro F1** (all classes weighted equally) is the more informative number. XGBoost has the highest macro F1, but the difference is within cross-validation noise (see below): its gains over Random Forest come mostly from the rarest classes, which have very few test samples.
+
+### Where the model is weak
+
+| Class | Test samples | RF recall | XGBoost recall |
+|---|---|---|---|
+| Heartbleed | 2 | 1.00 | 1.00 |
+| Infiltration | 7 | 0.43 (3/7) | 0.57 (4/7) |
+| Web Attack - SQL Injection | 4 | 0.25 (1/4) | 0.50 (2/4) |
+| Web Attack - XSS | 130 | 0.38 | 0.24 |
+
+- With 2 to 7 test samples, one extra correct prediction moves recall by 14 to 25 points. These rare-class numbers are **not statistically reliable**.
+- Web Attack Brute Force and XSS remain hard (F1 about 0.8 and 0.3 to 0.4): they look nearly identical to each other and to normal HTTP at the flow-statistics level. This is why the payload-based web-attack model exists (below).
+
+### Robustness checks (Random Forest, training set only, 5-fold stratified CV)
+
+| Experiment | Macro F1 |
+|---|---|
+| All 78 features | 0.870 ± 0.039 |
+| Without `Destination Port` | 0.863 ± 0.041 |
+| Top 10 / 20 / 40 features | 0.872 / 0.855 / 0.873 |
+
+- **`Destination Port` ablation:** it is the top feature by importance, but removing it changes macro F1 by only 0.007 (well inside the ±0.04 fold-to-fold spread), so the model does not rely on a port-number shortcut.
+- **Feature subsets:** 10 features match the full 78 within noise, so a reduced feature set is viable for live capture.
+- **Calibration:** sigmoid calibration did not improve log loss (0.00878 → 0.00896) and was not adopted.
+- **Realistic benign ratio:** after reweighting benign test rows (about 10.7×) to restore the original class share, Bot precision drops from 0.95 to 0.62. This quantifies the false-alarm cost that the balanced test set hides. Real networks are even more benign-dominated.
 
 ---
 
 ## Explainability (SHAP)
 
-Rather than treat the model as a black box, every prediction can be explained using SHAP (SHapley Additive exPlanations) — both offline and **live, inside the running dashboard**:
+- **Global importance:** [`shap_summary.png`](shap_summary.png) (Random Forest) and [`shap_summary_xgb.png`](shap_summary_xgb.png) (XGBoost, stratified 50-per-class sample).
+- **Live per-alert explanations:** the dashboard's "Explain an Alert" panel computes SHAP values on demand for the selected flow and shows the top features pushing the prediction toward or away from the predicted class.
+- **Confusion matrices:** linear, log-scale (reveals rare-class errors), and row-normalized (= per-class recall) for both models: `confusion_matrix*.png` (Random Forest) and `confusion_matrix*_xgb.png` (XGBoost).
 
-- **Global feature importance** ([`shap_summary.png`](shap_summary.png)) shows which features matter most across all predictions
-- **Live per-alert explanations**: the dashboard includes an "Explain an Alert" panel where any alert in the current session can be selected, and SHAP computes a real, on-demand explanation showing exactly which features drove that specific prediction (and in which direction) — not a static example, but live computation on the actual flow data behind that alert
-
-This directly answers the "how do you trust an ML-based security decision?" question that black-box classifiers can't.
+SHAP explains what the *model* relies on; it does not prove causality, and correlated features share credit.
 
 ---
 
-## Custom Packet Capture & Real-Time Pipeline
+## Web-attack payload classifier
 
-In addition to CICIDS2017 for training volume and attack-type coverage, this project includes two self-built, real, working components:
+Flow statistics describe how traffic behaves, not what it contains, so SQL injection and XSS are hard to detect from flow features alone. A separate model classifies HTTP payloads directly.
+
+- **Data:** 31,067 labeled payloads (`payload_full.csv`, derived from CSIC 2010): normal, sqli, xss, cmdi, path-traversal
+- **Model:** character-level TF-IDF (2 to 4-grams, 5,000 features) + class-weighted Logistic Regression, saved as `web_attack_model.pkl` and `web_attack_vectorizer.pkl`
+- **Accuracy:** 99.84% on a stratified held-out split (SQLi recall 1.00)
+- **Leakage check:** no exact duplicate payloads across train and test
+- **Interpretability check:** the highest-weighted n-grams for sqli, xss and path-traversal correspond to real syntax (`' or `, `><`, `../`); a few fragments (such as the literal string `xss`) are dataset artifacts
+- **Evasion test:** URL-encoded SQL injection was initially classified as normal (0.89 confidence). The API now URL-decodes payloads (up to two layers) before classification, and the same payload is classified as sqli (0.985)
+
+**Caveats:** the dataset is synthetic and template-based, so 99.84% says more about the dataset than about real-world robustness. Only encoding evasion was tested. In a real deployment, payloads would have to come from a point that sees decrypted HTTP (a reverse proxy or WAF), since flow capture never sees payloads. This model complements rule-based WAFs; it does not replace them.
+
+---
+
+## Custom packet capture
 
 **1. Offline flow extraction** ([`extract_features.py`](extract_features.py)):
-- Captured real benign and attack traffic (via `tcpdump` + Nmap SYN scans) in an isolated lab environment
-- Built a custom flow-reconstruction engine in Python/Scapy — canonicalized 5-tuple grouping, configurable inactivity timeout, and engineered time-window aggregate features (e.g., distinct destination ports contacted by the same source IP in a trailing 2-second window) — this single feature averaged 0 for benign traffic and ~144 for port-scan traffic, cleanly separating the classes
+- Self-captured benign traffic and a real Nmap SYN scan (`tcpdump` + Nmap) in an isolated lab
+- Custom flow reconstruction: canonicalized bidirectional 5-tuple, 5-second inactivity timeout, and time-window features (for example, distinct destination ports contacted by one source in a trailing 2 seconds, which averaged about 0 for benign flows and about 144 for scan flows)
+- The two captures are tiny and come from different contexts (11 benign vs 13,485 scan flows), so this demonstrates the pipeline and feature engineering, not a generalizable classifier. CICIDS2017 is the primary training source.
 
-**2. Real-time live capture** ([`live_capture.py`](live_capture.py)):
-- Uses Scapy with the Npcap driver to sniff live packets directly off a network interface
-- Reconstructs flows in real time using the same timeout-based logic as the offline extractor
-- Feeds completed flows to the trained model and prints live predictions as traffic occurs
-- Sends Slack alerts for high-confidence, high-severity detections
-- **Honest limitation**: live features are a simplified subset of the 78 features used in offline training (full real-time replication of all 78 CICFlowMeter-style features was out of scope for this iteration) — live predictions demonstrate the real-time architecture end-to-end, but are not benchmarked at the same accuracy as the offline evaluation.
+**2. Real-time capture prototype** ([`live_capture.py`](live_capture.py)):
+- Scapy sniffer (Npcap on Windows, raw sockets on Linux), flow reconstruction with an idle timeout, model inference, and Slack alerts for high-severity classes above a fixed confidence threshold
+- **Limitation:** only 4 of the 78 training features are populated live (duration, packet count, byte count, destination port) and the other 74 are set to zero, with no forward/backward direction split. Live predictions therefore demonstrate the real-time architecture, not detection accuracy. The feature-subset result above suggests the fix: train a model on features that can be computed exactly from live packets.
 
 ---
 
 ## Inference API
 
-A standalone FastAPI service ([`api.py`](api.py)) decouples model serving from the dashboard:
+[`api.py`](api.py) (FastAPI, XGBoost + web-attack model). Interactive docs at `/docs`.
 
-- `GET /` — health check
-- `GET /classes` — list of the 15 classification labels
-- `POST /predict` — submit feature values, get a prediction + confidence
-- `POST /predict_sample` — convenience endpoint for demos: predicts a random real held-out row
+| Endpoint | Description |
+|---|---|
+| `GET /` | Health check |
+| `GET /classes` | The 15 flow-classification labels |
+| `POST /predict` | Flow features → predicted class + confidence |
+| `POST /predict_sample` | Predicts a random held-out sample row (demo) |
+| `POST /predict_web_attack` | HTTP payload → normal / sqli / xss / cmdi / path-traversal + confidence (payload is URL-decoded first) |
 
-Run with `uvicorn api:app --reload` and test with `curl`.
+`confidence` is the model's highest class probability. It is **not calibrated** and should not be read as a true probability of correctness.
 
 ---
 
-## Retraining Pipeline
+## Dashboard
 
-[`retrain_pipeline.py`](retrain_pipeline.py) demonstrates a real MLOps pattern, not just "run training again":
+[`app.py`](app.py) is a Streamlit app with six pages (Dashboard, Alerts, Traffic Monitor, System Analytics, Reports, Settings).
 
-1. Load current training data (optionally merged with newly labeled data)
+- Replays flows from `dashboard_sample_data.csv` (drawn only from the **held-out test split**: 1,200 benign rows plus up to 40 per attack class, so every class is represented) through the Random Forest, and computes SHAP explanations live.
+- **Real:** predictions, confidence values, severity counts (severity is a hand-written class→priority rule), SHAP explanations, evaluation images.
+- **Illustrative:** source/destination IPs and timestamps (the dataset has none; first 15 timestamps are randomly backdated).
+- KPI cards count non-benign predictions only ("Threats Detected"); their trend lines and percentage changes are computed from the session's alerts (second half vs first half of the session), so they are noisy while the session is small. The donuts and the alert table include benign flows.
+
+---
+
+## Retraining pipeline
+
+[`retrain_pipeline.py`](retrain_pipeline.py) implements champion/challenger promotion for the Random Forest:
+
+1. Load base training data (optionally merged with newly labeled data)
 2. Train a candidate model
-3. Evaluate the candidate against the currently deployed model on the same held-out set
-4. **Only promote the candidate if it performs at least as well** — the previous model is backed up automatically before any replacement
+3. Score the candidate and the deployed model on the same test split
+4. Promote the candidate only if its accuracy is at least as good; the old model is backed up with a timestamp first
+
+Known weaknesses: it manages only the Random Forest (the API serves XGBoost), it compares on accuracy rather than macro F1, and re-splitting after merging new data lets the old model see rows that are now in the test set. Planned fix: a frozen holdout set, macro F1 plus an accuracy floor, atomic model replacement, and a schema check on new data.
 
 ---
 
-## Tech Stack
+## Tech stack
 
 | Category | Tools |
 |---|---|
-| Data | CICIDS2017, self-captured pcap traffic |
-| Feature Engineering | Python, Scapy, Pandas, NumPy |
-| Modeling | scikit-learn (Random Forest), XGBoost |
+| Data | CICIDS2017, CSIC 2010-derived HTTP payloads, self-captured pcap |
+| Feature engineering | Python, Pandas, NumPy, Scapy |
+| Modeling | scikit-learn (Random Forest, Logistic Regression, TF-IDF), XGBoost |
 | Explainability | SHAP |
 | Dashboard | Streamlit, Plotly |
-| API | FastAPI, Uvicorn |
-| Live Capture | Scapy, Npcap |
-| Alerting | Slack (Incoming Webhooks) |
-| Traffic Capture | tcpdump, Nmap |
+| API | FastAPI, Uvicorn, Pydantic |
+| Live capture | Scapy (Npcap on Windows) |
+| Alerting | Slack incoming webhooks |
+| Packaging | Docker, Docker Compose |
 
 ---
 
-## Project Structure
+## Project structure
 
 ```
-├── app.py                          # Streamlit live dashboard
-├── api.py                          # FastAPI inference service
-├── live_capture.py                 # Real-time packet capture + prediction + Slack alerting
-├── extract_features.py             # Custom Scapy-based flow feature extractor (offline)
-├── preprocess_cicids.py            # CICIDS2017 cleaning pipeline (memory-safe, chunked)
-├── downsample_benign.py            # Class balancing for the dominant BENIGN class
-├── train_model.py                  # Random Forest training + evaluation
-├── train_xgboost.py                # XGBoost training + comparison vs Random Forest
-├── evaluate_model.py               # SHAP explainability + confusion matrix generation
-├── retrain_pipeline.py             # Compare-and-promote retraining logic
-├── make_sample_data.py             # Generates the small committed dashboard sample dataset
-├── nids_model.pkl                  # Trained Random Forest model
-├── nids_model_xgboost.pkl          # Trained XGBoost model
-├── label_encoder.pkl               # Label encoder for XGBoost
-├── dashboard_sample_data.csv       # Small sample used by the deployed dashboard
-├── normal_traffic.pcap             # Self-captured benign traffic sample
-├── portscan_traffic.pcap           # Self-captured attack traffic sample (Nmap SYN scan)
-├── traffic_features.csv            # Output of the custom flow extractor
-├── confusion_matrix.png / confusion_matrix_log.png
-├── shap_summary.png
+├── app.py                       # Streamlit dashboard (Random Forest)
+├── api.py                       # FastAPI service (XGBoost + web-attack model)
+├── live_capture.py              # Live capture prototype + Slack alerts
+├── explore_cicids.py            # Combine the 8 raw CICIDS2017 CSVs
+├── preprocess_cicids.py         # Memory-safe cleaning (chunked per file)
+├── downsample_benign.py         # Benign downsampling (keeps all attacks)
+├── check_labels.py              # Label-count check after cleaning
+├── check_features.py            # Sanity check of the custom flow extractor
+├── extract_features.py          # Custom Scapy flow-feature extractor
+├── train_model.py               # Random Forest baseline
+├── train_model_v2.py            # CV, ablation, tuning, calibration, realistic-ratio eval
+├── train_xgboost.py             # XGBoost + comparison with Random Forest
+├── evaluate_model.py            # SHAP + confusion matrices (Random Forest)
+├── evaluate_xgboost.py          # SHAP + confusion matrices (XGBoost)
+├── train_web_attack_model.py    # HTTP-payload classifier
+├── check_web_model.py           # Leakage, top n-grams, evasion checks
+├── retrain_pipeline.py          # Compare-and-promote retraining
+├── make_sample_data.py          # Builds dashboard_sample_data.csv from the test split
+├── nids_model.pkl               # Random Forest
+├── nids_model_xgboost.pkl       # XGBoost
+├── label_encoder.pkl            # Label encoder for XGBoost
+├── web_attack_model.pkl / web_attack_vectorizer.pkl
+├── dashboard_sample_data.csv    # Held-out sample used by the dashboard
+├── payload_full.csv             # HTTP payload dataset
+├── normal_traffic.pcap / portscan_traffic.pcap / traffic_features.csv
+├── confusion_matrix*.png / shap_summary*.png
+├── Dockerfile / docker-compose.yml / .dockerignore
 ├── requirements.txt
-└── .env                            # Slack webhook URL (not committed — see below)
+└── .env                         # Slack webhook URL (not committed)
 ```
 
 ---
 
-## Reproducing This Project
+## Run it
+
+### Docker (dashboard + API)
 
 ```bash
-# 1. Clone the repo
 git clone https://github.com/Somya0207/network-intrusion-detection-system.git
 cd network-intrusion-detection-system
 
-# 2. Install dependencies
-pip install -r requirements.txt
-
-# 3. (Optional, for full retraining) Download CICIDS2017's MachineLearningCSV.zip:
-#    https://www.unb.ca/cic/datasets/ids-2017.html
-#    Extract into a folder named MachineLearningCVE/ in the project root
-
-# 4. (Optional) Set up Slack alerting - create .env with:
-#    SLACK_WEBHOOK_URL=your_webhook_url_here
-
-# 5. Launch the dashboard (uses committed dashboard_sample_data.csv - no large downloads needed)
-streamlit run app.py
-
-# 6. (Optional) Run the inference API separately
-uvicorn api:app --reload
-
-# 7. (Optional, requires Npcap on Windows) Run live capture
-python live_capture.py
+docker compose up --build
 ```
 
+- Dashboard: http://localhost:8501
+- API docs: http://localhost:8000/docs
+
+Stop with `docker compose down`. No dataset download is needed; the image contains the trained models and the small held-out sample.
+
+**Live capture in Docker (Linux hosts only):** the capture container needs the host network and raw-socket capabilities:
+
+```bash
+# optional: create .env with SLACK_WEBHOOK_URL=...
+docker compose --profile capture up --build capture
+```
+
+Docker Desktop on Windows and macOS runs containers in a VM, so the container would see the VM's network, not your real interface. On Windows, run `python live_capture.py` natively with Npcap installed (as administrator).
+
+### Without Docker
+
+```bash
+pip install -r requirements.txt
+
+streamlit run app.py              # dashboard
+uvicorn api:app --reload          # API
+python live_capture.py            # live capture (admin rights; Npcap on Windows)
+```
+
+### Retraining from scratch (optional)
+
+Download CICIDS2017 `MachineLearningCSV.zip` from https://www.unb.ca/cic/datasets/ids-2017.html, extract it into `MachineLearningCVE/`, then run in order:
+
+```bash
+python explore_cicids.py
+python preprocess_cicids.py
+python downsample_benign.py
+python train_model.py
+python train_xgboost.py
+python evaluate_model.py
+python evaluate_xgboost.py
+python make_sample_data.py
+python train_model_v2.py          # CV, ablation, tuning (long-running)
+```
+
+Slack alerting: create `.env` with `SLACK_WEBHOOK_URL=your_webhook_url`.
+
 ---
 
-## Known Limitations & Future Work
+## Known limitations
 
-- Rare attack classes (Heartbleed, SQL Injection, Infiltration) have too few real-world samples for statistically reliable evaluation — a documented, honest limitation rather than a hidden one
-- Live capture cannot run on cloud hosting (requires direct NIC access) — it's a local-only component by nature; the deployed dashboard uses simulated live predictions on real held-out data instead
-- Live real-time features are a simplified subset of the full 78-feature offline pipeline — full real-time feature parity is a planned enhancement
-- Dashboard source/destination IPs shown in the simulated stream are synthesized for display purposes, since CICIDS2017's ML-ready CSV format does not retain real IP addresses
-- Slack alerting currently uses a fixed confidence/class threshold rather than a tuned, adaptive alerting policy
+- **Dataset:** CICIDS2017 is lab-generated and dated, has known labeling and duplicate issues, and random splits can place near-duplicate flows from one attack session in both train and test, which can inflate scores. The ML-ready CSVs carry no timestamps, so a time- or session-aware split was not possible.
+- **Class prior:** training and test data are about two-thirds attacks; real traffic is overwhelmingly benign, so real-world precision and false-alarm rates would be worse (see the realistic-ratio result).
+- **Rare classes:** Heartbleed, SQL Injection and Infiltration have 11, 21 and 36 samples in total, so their metrics are unreliable.
+- **`Destination Port`** is a feature; the ablation suggests the model does not depend on it, but this was measured only on CICIDS2017.
+- **Live capture** populates only 4 of the 78 features, so it demonstrates the architecture, not accuracy. It also lacks locking between its two threads, FIN/RST flow termination, and alert de-duplication.
+- **Confidence scores are uncalibrated** and the Slack threshold is fixed, not tuned.
+- **Dashboard** uses synthetic IPs and timestamps, its KPI trend lines are noisy while the session is small, and it serves the Random Forest while the API serves XGBoost.
+- **Web-attack model:** trained on a synthetic dataset; only URL-encoding evasion was tested; it needs decrypted payloads.
+- **Retraining pipeline:** see the weaknesses listed above.
+- **Model files** are pickles: only load models you created, and keep scikit-learn / XGBoost versions identical to the ones used for training.
 
----
+## Future work
 
-## Live Demo
-
-**Dashboard**: https://network-intrusion-detection-system-eflspv5g9cnxf4rzfwuky2.streamlit.app/
+- Train a live-capture model on features that can be computed exactly from packets (the 10-feature result supports this)
+- Time- or session-aware evaluation using the `TrafficLabelling` version of CICIDS2017
+- Incident-level alert aggregation per source IP; tuned, per-class alert thresholds
+- Frozen-holdout, macro-F1-based retraining with drift monitoring
+- Move the dashboard to XGBoost and regenerate its evaluation artifacts
 
 ---
 
 ## Author
 
-Built as a hands-on deep dive into network security and applied machine learning — from raw packet capture through model deployment, explainability, and production-style serving.
+Somya Neema. Built as an end-to-end project in network security and applied machine learning, from raw packet capture through modeling, explainability, serving and packaging.

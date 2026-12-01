@@ -1,0 +1,29 @@
+# Large datasets (not needed at runtime)
+MachineLearningCVE/
+cicids2017_combined.csv
+cicids2017_cleaned.csv
+cicids2017_downsampled.csv
+payload_full.csv
+traffic_features.csv
+*.pcap
+
+# Extra / experimental / backup models
+nids_model_backup_*.pkl
+nids_model_v2*.pkl
+
+# Secrets and local config
+.env
+.streamlit/secrets.toml
+
+# Logs and outputs of experiments
+*.txt
+!requirements.txt
+
+# Python and tooling
+__pycache__/
+*.pyc
+.git/
+.gitignore
+.vscode/
+.venv/
+venv/

@@ -2,6 +2,7 @@ from fastapi import FastAPI
 from pydantic import BaseModel
 import joblib
 import pandas as pd
+from urllib.parse import unquote
 
 app = FastAPI(title="NIDS Prediction API")
 
@@ -9,7 +10,16 @@ model = joblib.load("nids_model_xgboost.pkl")
 label_encoder = joblib.load("label_encoder.pkl")
 
 # Load feature column order from the training data (must match exactly)
-FEATURE_COLUMNS = pd.read_csv("cicids2017_downsampled.csv", nrows=1).drop(columns=['Label']).columns.tolist()
+FEATURE_COLUMNS = list(model.get_booster().feature_names)
+SAMPLE_DF = pd.read_csv("dashboard_sample_data.csv")
+
+def normalize_payload(s: str) -> str:
+    for _ in range(2):              # also catches double encoding (%2527)
+        decoded = unquote(s)
+        if decoded == s:
+            break
+        s = decoded
+    return s
 
 class FlowFeatures(BaseModel):
     features: dict  # {feature_name: value, ...}
@@ -61,7 +71,8 @@ class HttpPayload(BaseModel):
 
 @app.post("/predict_web_attack")
 def predict_web_attack(data: HttpPayload):
-    X_vec = web_attack_vectorizer.transform([data.payload])
+    clean = normalize_payload(data.payload)
+    X_vec = web_attack_vectorizer.transform([clean])
     pred = web_attack_model.predict(X_vec)[0]
     proba = web_attack_model.predict_proba(X_vec).max()
     return {

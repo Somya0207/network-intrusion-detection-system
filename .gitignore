@@ -16,3 +16,18 @@ venv/
 # OS
 .DS_Store
 Thumbs.db
+
+# Secrets for Streamlit (the folder also holds config, so ignore only secrets)
+.streamlit/secrets.toml
+
+# Experimental models from train_model_v2.py (the calibrated one is several hundred MB)
+nids_model_v2*.pkl
+
+# Experiment logs and old copies
+v2_results.txt
+v2_smoke.txt
+xgb_results.txt
+eval_xgb.txt
+web_checks.txt
+live_out.txt
+dashboard_sample_data_old.csv

@@ -1,5 +1,6 @@
 import streamlit as st
 import pandas as pd
+import numpy as np
 from datetime import datetime, timedelta
 import random
 import plotly.graph_objects as go
@@ -136,21 +137,39 @@ st.divider()
 # =========================================================
 # PAGE: DASHBOARD
 # =========================================================
+
+def chunk_values(df, fn, n=7):
+    df = df.sort_values("timestamp").reset_index(drop=True)
+    parts = [df.iloc[i] for i in np.array_split(np.arange(len(df)), n)]
+    return [float(fn(p)) if len(p) else 0.0 for p in parts]
+
+def delta_str(vals):
+    half = len(vals) // 2
+    old, new = np.mean(vals[:half]), np.mean(vals[half:])
+    pct = 0.0 if old == 0 else (new - old) / old * 100
+    return f"{'↑' if pct >= 0 else '↓'} {abs(pct):.1f}%"
+
 if nav_selection == "Dashboard":
-    total_alerts = len(alerts_df)
-    high_severity = len(alerts_df[alerts_df["severity"].isin(["High", "Critical"])])
+    threats_df = alerts_df[alerts_df["attack_type"] != "BENIGN"]
+    total_alerts = len(threats_df)
+    high_severity = len(threats_df[threats_df["severity"].isin(["High", "Critical"])])
+    unique_ips = threats_df["src_ip"].nunique()
     avg_confidence = alerts_df["confidence"].mean()
-    unique_ips = alerts_df["src_ip"].nunique()
+
+    t1 = chunk_values(alerts_df, lambda c: (c["attack_type"] != "BENIGN").sum())
+    t2 = chunk_values(alerts_df, lambda c: c["severity"].isin(["High", "Critical"]).sum())
+    t3 = chunk_values(alerts_df, lambda c: c["confidence"].mean() * 100)
+    t4 = chunk_values(alerts_df, lambda c: c.loc[c["attack_type"] != "BENIGN", "src_ip"].nunique())
 
     kpi1, kpi2, kpi3, kpi4 = st.columns(4)
     with kpi1:
-        sparkline_kpi("Total Alerts", total_alerts, "↑ 8.4%", True, [3,5,4,7,6,8,total_alerts], "#3b82f6")
+        sparkline_kpi("Threats Detected", total_alerts, delta_str(t1), False, t1, "#3b82f6")
     with kpi2:
-        sparkline_kpi("High Severity Alerts", high_severity, "↑ 15.3%", False, [2,3,2,4,5,6,high_severity], "#ef4444")
+        sparkline_kpi("High Severity Alerts", high_severity, delta_str(t2), False, t2, "#ef4444")
     with kpi3:
-        sparkline_kpi("Avg Detection Confidence", f"{avg_confidence:.0%}", "↑ 2.1%", True, [65,68,70,69,72,70,int(avg_confidence*100)], "#22c55e")
+        sparkline_kpi("Avg Detection Confidence", f"{avg_confidence:.0%}", delta_str(t3), True, t3, "#22c55e")
     with kpi4:
-        sparkline_kpi("Unique Source IPs", unique_ips, "↓ 3.2%", False, [18,17,16,15,14,15,unique_ips], "#a855f7")
+        sparkline_kpi("Unique Threat Sources", unique_ips, delta_str(t4), False, t4, "#a855f7")
     st.divider()
 
     donut_col1, donut_col2 = st.columns(2)
@@ -315,8 +334,7 @@ elif nav_selection == "System Analytics":
 # =========================================================
 elif nav_selection == "Reports":
     st.subheader("Model Performance Report")
-    st.caption("Metrics from offline evaluation on a class-balanced CICIDS2017 test set (625,740 flows, 15 classes).")
-
+    st.caption("Metrics from offline evaluation on a held-out CICIDS2017 test set (125,148 flows, 15 classes; about 68% attack traffic).")
     r1, r2 = st.columns(2)
     with r1:
         st.metric("Random Forest Accuracy", "99.66%")

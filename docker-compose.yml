@@ -1,0 +1,45 @@
+services:
+  dashboard:
+    build: .
+    image: nids-app
+    container_name: nids-dashboard
+    ports:
+      - "8501:8501"
+    command: ["streamlit", "run", "app.py", "--server.port=8501", "--server.address=0.0.0.0", "--server.headless=true"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+  api:
+    build: .
+    image: nids-app
+    container_name: nids-api
+    ports:
+      - "8000:8000"
+    command: ["uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+  # Linux hosts only: needs the host network and raw-socket capabilities.
+  # Start with:  docker compose --profile capture up --build capture
+  capture:
+    profiles: ["capture"]
+    build: .
+    image: nids-app
+    container_name: nids-capture
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    env_file:
+      - path: .env
+        required: false      # needs Docker Compose v2.24+; remove if you do not use Slack
+    command: ["python", "live_capture.py"]
+    restart: "no"

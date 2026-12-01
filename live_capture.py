@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 
 MODEL = joblib.load("nids_model_xgboost.pkl")
 LABEL_ENCODER = joblib.load("label_encoder.pkl")
-FEATURE_COLUMNS = pd.read_csv("cicids2017_downsampled.csv", nrows=1).drop(columns=['Label']).columns.tolist()
+FEATURE_COLUMNS = list(MODEL.get_booster().feature_names)
 
 FLOW_TIMEOUT = 5.0
 active_flows = defaultdict(list)

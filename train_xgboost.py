@@ -6,6 +6,7 @@ from sklearn.metrics import classification_report, accuracy_score
 from xgboost import XGBClassifier
 import joblib
 import time
+from sklearn.metrics import f1_score
 
 print("Loading data...")
 df = pd.read_csv("cicids2017_downsampled.csv")
@@ -47,14 +48,11 @@ joblib.dump(le, "label_encoder.pkl")
 print("\nSaved nids_model_xgboost.pkl and label_encoder.pkl")
 
 # ---- Quick comparison table vs Random Forest ----
-print("\n" + "="*50)
-print("Loading Random Forest for side-by-side comparison...")
-rf_model = joblib.load("nids_model.pkl")
-rf_pred = rf_model.predict(X.iloc[X_test.index] if hasattr(X_test, 'index') else X_test)
-# Note: RF was trained on string labels directly, XGBoost on encoded - predict on same X_test
-rf_pred_on_test = rf_model.predict(pd.DataFrame(X_test, columns=X.columns))
-rf_acc = accuracy_score(y_test_labels, rf_pred_on_test)
 
-print(f"\nRandom Forest accuracy: {rf_acc:.4f}")
-print(f"XGBoost accuracy:       {accuracy_score(y_test, y_pred):.4f}")
-print(f"XGBoost train time:     {train_time:.1f}s")
+rf_model = joblib.load("nids_model.pkl")
+rf_pred = rf_model.predict(X_test)
+
+print("\n=== Random Forest vs XGBoost (same test split) ===")
+print(f"RF  accuracy: {accuracy_score(y_test_labels, rf_pred):.4f}  macro F1: {f1_score(y_test_labels, rf_pred, average='macro'):.4f}")
+print(f"XGB accuracy: {accuracy_score(y_test_labels, y_pred_labels):.4f}  macro F1: {f1_score(y_test_labels, y_pred_labels, average='macro'):.4f}")
+print(f"XGB train time: {train_time:.1f}s")
